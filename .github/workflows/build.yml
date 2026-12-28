@@ -1,0 +1,85 @@
+# Builds the wheel, and on a tag puts it on that tag's release page with its SHA-256.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v[0-9]*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Git's bash with -e and -o pipefail, so a step ends with its first command that fails.
+    shell: bash
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12.10"
+          architecture: x64
+      - name: Install the build's Python tools
+        run: |
+          python -m pip install --require-hashes --only-binary :all: --no-deps -r requirements.txt
+      - name: Fetch the pinned sources
+        run: python fetch_sources.py sources
+      - name: Build
+        shell: cmd
+        run: call build.cmd sources work "%pythonLocation%\python.exe"
+      - name: Check the wheel
+        run: python check_wheel.py work/wheel/*.whl
+      - name: Load it
+        run: |
+          python -m pip install --require-hashes --only-binary :all: --no-deps -r requirements-test.txt
+          python -m pip install --no-deps --no-index work/wheel/*.whl
+          python -c "import ctranslate2 as c; t = c.get_supported_compute_types('cpu'); print(c.__version__, sorted(t)); assert 'int8' in t"
+      - name: Its SHA-256
+        run: |
+          mkdir dist
+          cp work/wheel/*.whl dist/
+          cd dist
+          sha256sum --text *.whl | tee SHA256SUMS
+          { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wheel
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release
+      actions: read # the wheel of the job before
+      id-token: write # the attestation's signature
+      attestations: write # the attestation
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Take the wheel of the job before
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name wheel --dir dist
+          cd dist
+          sha256sum --check SHA256SUMS
+      # A signed statement that this workflow made the wheel. README.md, "Using it", says how to check it.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.whl
+      - name: Release it
+        run: |
+          { echo 'SHA-256:'; echo; echo '```'; cat dist/SHA256SUMS; echo '```'; } > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md dist/*.whl dist/SHA256SUMS
